@@ -44,7 +44,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 /* Barra superior */
 .top{position:sticky;top:env(safe-area-inset-top,0px);z-index:20;background:var(--surface);border-bottom:1px solid var(--line)}
 .top-in{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-block:10px;flex-wrap:wrap}
-.brand{display:flex;align-items:center;gap:10px}
+.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#sync{font-size:.74rem}
 .mark{width:34px;height:34px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-family:var(--f-display);font-weight:800;font-size:18px}
 .brand strong{font-family:var(--f-display);font-size:1.08rem;display:block;line-height:1.1}
 .brand small{color:var(--muted);font-size:.78rem;letter-spacing:.06em;text-transform:uppercase}
@@ -227,7 +228,7 @@ dialog::backdrop{background:rgba(20,10,16,.45)}
 
 <header class="top">
   <div class="wrap top-in">
-    <div class="brand"><span class="mark" aria-hidden="true">%</span><div><strong>Costeo de Recetas</strong><small>Cocina y barra</small></div></div>
+    <div class="brand"><span class="mark" aria-hidden="true">%</span><div><strong>Costeo de Recetas</strong><small>Cocina y barra</small></div><span id="sync" class="pill none">Solo en este navegador</span></div>
     <nav class="tabs" role="tablist" aria-label="Secciones">
       <button role="tab" data-view="recetas" id="tab-recetas">Recetas</button>
       <button role="tab" data-view="insumos" id="tab-insumos">Insumos</button>
@@ -323,10 +324,96 @@ function load(){
   if (!S || !Array.isArray(S.ings) || !Array.isArray(S.recs)) S = seed();
   S.settings = Object.assign(structuredClone(DEFAULT_SETTINGS), S.settings || {});
 }
-let saveT;
+/* Modo de guardado: 'local' (archivo suelto, guarda en el navegador) o 'shared' (publicada: base de datos compartida). */
+let mode = 'local', DB = null, readOnly = false, syncState = 'local';
+const synced = new Map();         // ruta → JSON confirmado por la base
+const inflight = new Set(), again = new Set();
+let saveT, flushT;
 function save(){
-  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e) {}
-  const el = $('#savedNote'); if (el){ el.textContent = 'Guardando…'; clearTimeout(saveT); saveT = setTimeout(()=>{ if($('#savedNote')) $('#savedNote').textContent = 'Guardado automáticamente'; }, 450); }
+  if (mode === 'local'){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e) {} }
+  else { clearTimeout(flushT); flushT = setTimeout(flush, 600); }
+  const el = $('#savedNote'); if (el){ el.textContent = 'Guardando…'; clearTimeout(saveT); saveT = setTimeout(()=>{ if($('#savedNote')) $('#savedNote').textContent = mode === 'shared' ? 'Guardado para todo el equipo' : 'Guardado automáticamente'; }, 700); }
+}
+function localDocs(){
+  const m = new Map();
+  S.ings.forEach(i => m.set('ings/' + i.id, i));
+  S.recs.forEach(r => m.set('recs/' + r.id, r));
+  m.set('config/settings', S.settings);
+  return m;
+}
+async function flush(){
+  if (mode !== 'shared' || readOnly) return;
+  const local = localDocs(), jobs = [];
+  local.forEach((body, path) => { const j = JSON.stringify(body); if (synced.get(path) !== j) jobs.push([path, body, j]); });
+  synced.forEach((_, path) => { if (!local.has(path)) jobs.push([path, null, null]); });
+  for (const [path, body, j] of jobs){
+    if (inflight.has(path)){ again.add(path); continue; }
+    inflight.add(path);
+    try {
+      if (body) await DB.doc(path).set(JSON.parse(j)); else await DB.doc(path).delete();
+      if (body) synced.set(path, j); else synced.delete(path);
+    } catch(e) {
+      if (e && e.code === 'invalid_argument'){ readOnly = true; setSync('readonly'); toast('Tu acceso es de solo lectura: los cambios no se guardan'); inflight.delete(path); return; }
+      if (e && e.code === 'quota_exceeded') toast('Se llenó el espacio de datos. Borra recetas o insumos que no uses.');
+      else toast('No se pudo guardar un cambio. Se reintentará.');
+      again.add(path);
+    }
+    inflight.delete(path);
+  }
+  if (again.size){ again.clear(); clearTimeout(flushT); flushT = setTimeout(flush, 1500); }
+}
+function setSync(s){
+  syncState = s;
+  const el = $('#sync'); if (!el) return;
+  const T = {local:['Solo en este navegador','none'], loading:['Cargando datos…','warn'], shared:['Compartido con el equipo','ok'], stale:['Sin conexión: puede no estar al día','warn'], readonly:['Solo lectura','none'], error:['No se pudo conectar a los datos','bad']}[s];
+  el.textContent = T[0]; el.className = 'pill ' + T[1];
+}
+async function connectDb(){
+  let db = null;
+  try { db = window.claude?.use ? await window.claude.use('db') : null; } catch(e) { db = null; }
+  if (!db) return;
+  DB = db; mode = 'shared'; setSync('loading');
+  S = {v:1, settings:structuredClone(DEFAULT_SETTINGS), ings:[], recs:[]}; loadingShared = true; render();
+  try { const u = await window.claude.use('user'); if (u && (await u.can('data.write')) === false){ readOnly = true; } } catch(e) {}
+  const pending = new Set(['ings','recs','config']);
+  const timer = setTimeout(() => { if (pending.size) { setSync('stale'); loadingShared = false; render(); } }, 10000);
+  const done = (name, snap) => { if (!snap.metadata.fromCache && pending.delete(name) && !pending.size){ clearTimeout(timer); loadingShared = false; setSync(readOnly ? 'readonly' : 'shared'); rerender(); } };
+  const fail = e => { clearTimeout(timer); loadingShared = false; setSync(e && e.code === 'revoked' ? 'readonly' : 'error'); render(); };
+  const apply = (coll, snap) => {
+    let changed = false;
+    const arr = coll === 'ings' ? S.ings : S.recs, seen = new Set();
+    snap.docs.forEach(d => {
+      const path = coll + '/' + d.id, j = JSON.stringify(d.data()); seen.add(d.id);
+      const cur = arr.find(x => x.id === d.id), curJ = cur ? JSON.stringify(cur) : null;
+      const localPending = cur && synced.has(path) && curJ !== synced.get(path);
+      synced.set(path, j);
+      if (localPending || curJ === j) return;
+      const body = JSON.parse(j); body.id = d.id;
+      if (cur) Object.keys(cur).forEach(k => delete cur[k]), Object.assign(cur, body); else arr.push(body);
+      changed = true;
+    });
+    for (let i = arr.length - 1; i >= 0; i--){
+      const path = coll + '/' + arr[i].id;
+      if (!seen.has(arr[i].id) && synced.has(path)){ synced.delete(path); arr.splice(i, 1); changed = true; }
+    }
+    return changed;
+  };
+  DB.collection('ings').onSnapshot(snap => { if (apply('ings', snap)) rerender(); done('ings', snap); }, fail);
+  DB.collection('recs').onSnapshot(snap => { if (apply('recs', snap)) rerender(); done('recs', snap); }, fail);
+  DB.doc('config/settings').onSnapshot(snap => {
+    if (snap.exists){ const j = JSON.stringify(snap.data()); const pend = synced.has('config/settings') && JSON.stringify(S.settings) !== synced.get('config/settings');
+      synced.set('config/settings', j); if (!pend && JSON.stringify(S.settings) !== j){ S.settings = Object.assign(structuredClone(DEFAULT_SETTINGS), JSON.parse(j)); rerender(); } }
+    done('config', snap);
+  }, fail);
+}
+let loadingShared = false;
+/* Re-dibuja sin perder el cursor del campo en el que alguien está escribiendo. */
+function rerender(){
+  const a = document.activeElement, id = a && a.id, pos = a && a.selectionStart;
+  if (view === 'editor' && !rec(editingId)) { setView('recetas'); return; }
+  if (dlg.open) return;
+  render();
+  if (id){ const n = document.getElementById(id); if (n){ n.focus(); try { n.setSelectionRange(pos, pos); } catch(e) {} } }
 }
 
 /* ---------- Cálculos ---------- */
@@ -440,11 +527,12 @@ function renderList(){
         ${[['todas','Todas'],['platillo','Platillos'],['coctel','Cócteles'],['base','Preparaciones base']].map(([k,n]) => `<button class="chip" data-f="${k}" aria-pressed="${listFilter===k}">${n}</button>`).join('')}
       </div>
     </div>
-    ${list.length ? `<div class="grid">${list.map(card).join('')}</div>` :
+    ${loadingShared ? `<div class="empty"><h2>Cargando las recetas del equipo…</h2><p>Un momento.</p></div>` : list.length ? `<div class="grid">${list.map(card).join('')}</div>` :
       `<div class="empty"><h2>${S.recs.length ? 'Nada coincide con tu búsqueda' : 'Aún no tienes recetas'}</h2>
         <p>${S.recs.length ? 'Prueba con otra palabra o cambia el filtro.' : 'Crea tu primera receta: escribe los ingredientes y la app calcula el costo y el precio sugerido.'}</p>
-        ${S.recs.length ? '' : '<button class="btn primary" id="newRec2">+ Crear mi primera receta</button>'}</div>`}`;
+        ${S.recs.length ? '' : '<div class="inline"><button class="btn primary" id="newRec2">+ Crear mi primera receta</button><button class="btn" id="loadEx2">Ver con ejemplos</button></div>'}</div>`}`;
   $('#newRec').onclick = newRecipe; $('#newRec2') && ($('#newRec2').onclick = newRecipe);
+  $('#loadEx2') && ($('#loadEx2').onclick = () => { addExamples(); toast('Ejemplos cargados'); });
   $('#clrSamples') && ($('#clrSamples').onclick = clearSamples);
   $('#q').oninput = e => { listQuery = e.target.value; const pos = e.target.selectionStart; renderList(); const n = $('#q'); n.focus(); n.setSelectionRange(pos,pos); };
   $$('.chip[data-f]').forEach(b => b.onclick = () => { listFilter = b.dataset.f; renderList(); });
@@ -465,6 +553,11 @@ function card(r){
     <dl class="kv"><div><dt>Costo porción</dt><dd class="num">${money(p.cost)}</dd></div>
     <div><dt>Precio menú</dt><dd class="num">${p.menu > 0 ? money0(p.menu) : '—'}</dd></div></dl>
     <div class="foot"><span>Costo ${pct(p.pct)} · meta ${pct(p.target)}</span><span>Sugerido ${money0(p.sugMenu)}</span></div></button>`;
+}
+function addExamples(){
+  const s = seed(); const has = new Set([...S.ings.map(i=>i.id), ...S.recs.map(r=>r.id)]);
+  S.ings.push(...s.ings.filter(i => !has.has(i.id))); S.recs.push(...s.recs.filter(r => !has.has(r.id)));
+  save(); render();
 }
 function newRecipe(){
   const r = {id:uid(), name:'', kind:'platillo', portions:1, yieldQty:1, yieldUnit:'l', extraPct:S.settings.extra.platillo, target:S.settings.target.platillo, menuPrice:'', notes:'', items:[{t:'i',id:'',qty:'',unit:'g'}]};
@@ -764,7 +857,7 @@ function renderSettings(){
         <p>Cambiar estos valores no modifica las recetas que ya existen.</p>
       </section>
       <section class="panel"><h2>Respaldo</h2>
-        <p>Tus datos se guardan en este navegador. Haz un respaldo de vez en cuando o para pasarlos a otro equipo.</p>
+        <p>${mode === 'shared' ? 'Las recetas se guardan en línea y las ve todo el equipo que tenga la liga. Un respaldo sirve como copia de seguridad.' : 'Tus datos se guardan en este navegador. Haz un respaldo de vez en cuando o para pasarlos a otro equipo.'}</p>
         <div class="inline"><button class="btn" id="bkCopy">Copiar respaldo</button><button class="btn" id="bkDl">Descargar archivo</button></div>
         <label class="f" for="bkIn">Restaurar: pega aquí un respaldo<textarea class="inp" id="bkIn" rows="3" placeholder='{"v":1,...}'></textarea></label>
         <div class="inline"><button class="btn" id="bkRestore">Restaurar desde texto</button><label class="btn" for="bkFile">Abrir archivo…</label><input type="file" id="bkFile" accept=".json,application/json" hidden></div>
@@ -782,7 +875,10 @@ function renderSettings(){
   bind('eP', el => st.extra.platillo = num(el.value)); bind('eC', el => st.extra.coctel = num(el.value));
   const dump = () => JSON.stringify(S, null, 1);
   $('#bkCopy').onclick = () => copyText(dump(), 'Respaldo copiado');
-  $('#bkDl').onclick = () => { try { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([dump()], {type:'application/json'})); a.download = `costeo-respaldo-${today()}.json`; document.body.appendChild(a); a.click(); a.remove(); toast('Descarga iniciada'); } catch(e) { copyText(dump(), 'Respaldo copiado'); } };
+  $('#bkDl').onclick = async () => {
+    const dl = window.claude?.use ? await window.claude.use('downloads').catch(() => null) : null;
+    if (dl){ try { await dl.save({filename:`costeo-respaldo-${today()}.json`, data:new Blob([dump()], {type:'application/json'})}); toast('Respaldo descargado'); } catch(e) { if (e?.code !== 'declined') copyText(dump(), 'Respaldo copiado'); } return; }
+    try { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([dump()], {type:'application/json'})); a.download = `costeo-respaldo-${today()}.json`; document.body.appendChild(a); a.click(); a.remove(); toast('Descarga iniciada'); } catch(e) { copyText(dump(), 'Respaldo copiado'); } };
   const restore = async txt => {
     let data; try { data = JSON.parse(txt); } catch(e) { toast('Ese texto no es un respaldo válido'); return; }
     if (!data || !Array.isArray(data.ings) || !Array.isArray(data.recs)) { toast('Ese texto no es un respaldo válido'); return; }
@@ -793,12 +889,10 @@ function renderSettings(){
   $('#bkFile').onchange = e => { const f = e.target.files[0]; if (!f) return; const fr = new FileReader(); fr.onload = () => restore(fr.result); fr.readAsText(f); };
   $('#loadEx').onclick = async () => {
     if (!await askConfirm('¿Cargar ejemplos?', 'Se agregan 4 recetas y 17 insumos de ejemplo a lo que ya tienes. Puedes borrarlos después.', 'Cargar', false)) return;
-    const s = seed(); const has = new Set([...S.ings.map(i=>i.id), ...S.recs.map(r=>r.id)]);
-    S.ings.push(...s.ings.filter(i => !has.has(i.id))); S.recs.push(...s.recs.filter(r => !has.has(r.id)));
-    save(); setView('recetas'); toast('Ejemplos cargados');
+    addExamples(); setView('recetas'); toast('Ejemplos cargados');
   };
   $('#wipe').onclick = async () => {
-    if (!await askConfirm('¿Borrar todo?', 'Se eliminarán todas tus recetas e insumos de este navegador. Haz un respaldo antes si lo necesitas.', 'Borrar todo')) return;
+    if (!await askConfirm('¿Borrar todo?', `Se eliminarán todas las recetas e insumos${mode === 'shared' ? ' para todo el equipo' : ' de este navegador'}. Haz un respaldo antes si lo necesitas.`, 'Borrar todo')) return;
     S = {v:1, settings:S.settings, ings:[], recs:[]}; save(); setView('recetas'); toast('Datos borrados');
   };
 }
@@ -836,5 +930,7 @@ function renderGuide(){
 
 load();
 setView('recetas');
+setSync('local');
+connectDb();
 })();
 </script>
